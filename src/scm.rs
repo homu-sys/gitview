@@ -82,6 +82,18 @@ impl Provider {
             Self::Codeberg => "oauth2",
         }
     }
+
+    pub(crate) fn browser_login_url(self) -> &'static str {
+        match self {
+            Self::GitHub => {
+                "https://github.com/settings/tokens/new?description=gitview&scopes=repo"
+            }
+            Self::GitLab => {
+                "https://gitlab.com/-/user_settings/personal_access_tokens?name=gitview&scopes[]=api&scopes[]=write_repository"
+            }
+            Self::Codeberg => "https://codeberg.org/user/settings/applications",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -581,6 +593,25 @@ mod tests {
     fn encodes_gitlab_projects() {
         assert_eq!(encode_component("group/sub/repo"), "group%2Fsub%2Frepo");
         assert_eq!(encode_component("owner/repo"), "owner%2Frepo");
+    }
+
+    #[test]
+    fn exposes_browser_login_urls() {
+        assert!(
+            Provider::GitHub
+                .browser_login_url()
+                .starts_with("https://github.com/settings/tokens")
+        );
+        assert!(
+            Provider::GitLab
+                .browser_login_url()
+                .starts_with("https://gitlab.com/-/user_settings/personal_access_tokens")
+        );
+        assert!(
+            Provider::Codeberg
+                .browser_login_url()
+                .starts_with("https://codeberg.org/user/settings/applications")
+        );
     }
 
     #[test]

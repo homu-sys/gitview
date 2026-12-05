@@ -273,6 +273,23 @@ impl App {
     fn start_scm_login(&mut self) {
         self.mode = Mode::Login;
         self.input.clear();
+        self.message = Some("paste a personal access token".to_string());
+    }
+
+    fn start_browser_login(&mut self) {
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        let provider = state.repo.provider;
+        self.mode = Mode::Login;
+        self.input.clear();
+        self.message = match open_browser(provider.browser_login_url()) {
+            Ok(()) => Some(format!(
+                "opened {} in browser; paste the token here",
+                provider.label()
+            )),
+            Err(err) => Some(format!("could not open browser: {err}")),
+        };
     }
 
     fn submit_scm_login(&mut self) {
@@ -327,7 +344,7 @@ impl App {
             return;
         };
         if state.token.is_none() {
-            self.message = Some("login with l first".to_string());
+            self.message = Some("login first with l or b".to_string());
             return;
         }
         if self.branch == state.base {
@@ -353,7 +370,7 @@ impl App {
             return;
         };
         let Some(token) = state.token.clone() else {
-            self.message = Some("login with l first".to_string());
+            self.message = Some("login first with l or b".to_string());
             return;
         };
         let repo = state.repo.clone();
@@ -382,13 +399,8 @@ impl App {
         if pull.url.is_empty() {
             return;
         }
-        match Command::new("xdg-open")
-            .arg(&pull.url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => self.message = Some("opened pull request".to_string()),
+        match open_browser(&pull.url) {
+            Ok(()) => self.message = Some("opened pull request".to_string()),
             Err(err) => self.message = Some(format!("could not open browser: {err}")),
         }
     }
@@ -575,6 +587,16 @@ impl App {
     }
 }
 
+fn open_browser(url: &str) -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
 fn load_scm_data(state: &mut ScmState) {
     state.error = None;
     let Some(token) = state.token.clone() else {
@@ -636,6 +658,7 @@ fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             KeyCode::Esc => {
                 app.mode = Mode::Normal;
                 app.input.clear();
+                app.message = None;
             }
             KeyCode::Enter => match app.mode {
                 Mode::Add => {
@@ -707,6 +730,7 @@ fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         Screen::Scm => match key.code {
             KeyCode::Esc => app.close_scm(),
             KeyCode::Char('l') => app.start_scm_login(),
+            KeyCode::Char('b') => app.start_browser_login(),
             KeyCode::Char('u') => app.push_scm(),
             KeyCode::Char('n') => app.start_pull_request(),
             KeyCode::Char('o') => app.open_selected_pull_request(),
@@ -835,7 +859,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Mode::PrTitle => ("PR title", app.input.clone()),
             Mode::Normal => ("", String::new()),
         };
-        Line::from(vec![
+        let mut spans = vec![
             Span::raw(" "),
             Span::styled(
                 label,
@@ -846,7 +870,15 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Span::raw("  "),
             Span::styled(shown, Style::default().fg(theme.text_bright)),
             Span::styled("_", Style::default().fg(theme.accent)),
-        ])
+        ];
+        if let Some(message) = &app.message {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                message.clone(),
+                Style::default().fg(theme.muted),
+            ));
+        }
+        Line::from(spans)
     } else if let Some(message) = &app.message {
         Line::from(vec![
             Span::raw(" "),
@@ -891,7 +923,8 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 theme,
                 &[
                     ("q", "quit"),
-                    ("l", "login"),
+                    ("l", "token"),
+                    ("b", "browser"),
                     ("u", "push"),
                     ("n", "new PR"),
                     ("o", "open"),
