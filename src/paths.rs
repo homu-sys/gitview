@@ -26,3 +26,10 @@ pub(crate) fn state_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/state"))
 }
+
+pub(crate) fn config_dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join("gitview")
+}

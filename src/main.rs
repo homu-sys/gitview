@@ -1,10 +1,12 @@
 mod git;
 mod paths;
+mod scm;
 mod theme;
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -21,6 +23,7 @@ use crate::git::{
     clone_repo, current_branch, load_repos, normalize_url, repo_dir, repo_name_from_url,
 };
 use crate::paths::{cache_dir, data_dir};
+use crate::scm::{PullRequest, RepoRef};
 use crate::theme::Theme;
 
 const MAX_PREVIEW: u64 = 2 * 1024 * 1024;
@@ -29,12 +32,15 @@ const MAX_PREVIEW: u64 = 2 * 1024 * 1024;
 enum Screen {
     Repos,
     Repo,
+    Scm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
     Add,
+    Login,
+    PrTitle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,17 @@ struct TreeEntry {
     is_dir: bool,
 }
 
+struct ScmState {
+    repo: RepoRef,
+    remote: String,
+    token: Option<String>,
+    account: Option<String>,
+    prs: Vec<PullRequest>,
+    selected_pr: usize,
+    base: String,
+    error: Option<String>,
+}
+
 struct App {
     picker: Picker,
     theme: Theme,
@@ -80,6 +97,7 @@ struct App {
     mode: Mode,
     input: String,
     message: Option<String>,
+    scm: Option<ScmState>,
 }
 
 impl App {
@@ -108,6 +126,7 @@ impl App {
             mode: Mode::Normal,
             input: String::new(),
             message: None,
+            scm: None,
         }
     }
 
@@ -193,6 +212,7 @@ impl App {
         self.selected_tree = initial_tree_index(&self.tree);
         self.focus = Focus::Tree;
         self.screen = Screen::Repo;
+        self.scm = None;
         self.load_preview();
     }
 
@@ -207,6 +227,201 @@ impl App {
         self.preview_error = None;
         self.preview_scroll = 0;
         self.message = None;
+    }
+
+    fn open_scm(&mut self) {
+        let Some(repo) = self.current_repo() else {
+            return;
+        };
+        let dir = repo.dir.clone();
+        let Some(remote) = scm::remote_url(&dir) else {
+            self.message = Some("no git remote found".to_string());
+            return;
+        };
+        let Some(repo_ref) = RepoRef::from_remote(&remote) else {
+            self.message = Some("unsupported SCM remote".to_string());
+            return;
+        };
+        let mut state = ScmState {
+            token: scm::load_token(repo_ref.provider),
+            repo: repo_ref,
+            remote,
+            account: None,
+            prs: Vec::new(),
+            selected_pr: 0,
+            base: scm::default_branch(&dir),
+            error: None,
+        };
+        load_scm_data(&mut state);
+        self.scm = Some(state);
+        self.screen = Screen::Scm;
+        self.message = None;
+    }
+
+    fn close_scm(&mut self) {
+        self.screen = Screen::Repo;
+        self.scm = None;
+        self.message = None;
+    }
+
+    fn refresh_scm(&mut self) {
+        if let Some(state) = self.scm.as_mut() {
+            load_scm_data(state);
+        }
+    }
+
+    fn start_scm_login(&mut self) {
+        self.mode = Mode::Login;
+        self.input.clear();
+    }
+
+    fn submit_scm_login(&mut self) {
+        let token = self.input.trim().to_string();
+        self.mode = Mode::Normal;
+        self.input.clear();
+        if token.is_empty() {
+            self.message = Some("token required".to_string());
+            return;
+        }
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        let provider = state.repo.provider;
+        match scm::account(provider, &token) {
+            Ok(account) => {
+                if let Err(err) = scm::save_token(provider, &token) {
+                    self.message = Some(format!("could not save token: {err}"));
+                    return;
+                }
+                if let Some(state) = self.scm.as_mut() {
+                    state.token = Some(token);
+                    state.account = Some(account);
+                    state.error = None;
+                }
+                self.refresh_scm();
+                self.message = Some(format!("logged in to {}", provider.label()));
+            }
+            Err(err) => self.message = Some(err),
+        }
+    }
+
+    fn push_scm(&mut self) {
+        let Some(repo) = self.current_repo() else {
+            return;
+        };
+        let dir = repo.dir.clone();
+        let branch = self.branch.clone();
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        let provider = state.repo.provider;
+        let token = state.token.clone();
+        match scm::push_branch(&dir, &branch, token.as_deref(), provider) {
+            Ok(()) => self.message = Some(format!("pushed {branch} to origin")),
+            Err(err) => self.message = Some(format!("push failed: {err}")),
+        }
+    }
+
+    fn start_pull_request(&mut self) {
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        if state.token.is_none() {
+            self.message = Some("login with l first".to_string());
+            return;
+        }
+        if self.branch == state.base {
+            self.message = Some(format!(
+                "create a branch before opening a PR from {}",
+                state.base
+            ));
+            return;
+        }
+        self.mode = Mode::PrTitle;
+        self.input.clear();
+    }
+
+    fn submit_pull_request(&mut self) {
+        let title = self.input.trim().to_string();
+        self.mode = Mode::Normal;
+        self.input.clear();
+        if title.is_empty() {
+            self.message = Some("PR title required".to_string());
+            return;
+        }
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        let Some(token) = state.token.clone() else {
+            self.message = Some("login with l first".to_string());
+            return;
+        };
+        let repo = state.repo.clone();
+        let base = state.base.clone();
+        let branch = self.branch.clone();
+        match scm::create_pull_request(&repo, &token, &title, &branch, &base) {
+            Ok(pull) => {
+                if let Some(state) = self.scm.as_mut() {
+                    state.prs.insert(0, pull);
+                    state.selected_pr = 0;
+                    state.error = None;
+                }
+                self.message = Some("pull request created".to_string());
+            }
+            Err(err) => self.message = Some(err),
+        }
+    }
+
+    fn open_selected_pull_request(&mut self) {
+        let Some(state) = self.scm.as_ref() else {
+            return;
+        };
+        let Some(pull) = state.prs.get(state.selected_pr) else {
+            return;
+        };
+        if pull.url.is_empty() {
+            return;
+        }
+        match Command::new("xdg-open")
+            .arg(&pull.url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.message = Some("opened pull request".to_string()),
+            Err(err) => self.message = Some(format!("could not open browser: {err}")),
+        }
+    }
+
+    fn next_pr(&mut self) {
+        if let Some(state) = self.scm.as_mut()
+            && !state.prs.is_empty()
+        {
+            state.selected_pr = (state.selected_pr + 1) % state.prs.len();
+        }
+    }
+
+    fn prev_pr(&mut self) {
+        if let Some(state) = self.scm.as_mut()
+            && !state.prs.is_empty()
+        {
+            state.selected_pr = state
+                .selected_pr
+                .checked_sub(1)
+                .unwrap_or(state.prs.len() - 1);
+        }
+    }
+
+    fn pr_top(&mut self) {
+        if let Some(state) = self.scm.as_mut() {
+            state.selected_pr = 0;
+        }
+    }
+
+    fn pr_bottom(&mut self) {
+        if let Some(state) = self.scm.as_mut() {
+            state.selected_pr = state.prs.len().saturating_sub(1);
+        }
     }
 
     fn next_repo(&mut self) {
@@ -360,6 +575,31 @@ impl App {
     }
 }
 
+fn load_scm_data(state: &mut ScmState) {
+    state.error = None;
+    let Some(token) = state.token.clone() else {
+        state.account = None;
+        state.prs.clear();
+        state.selected_pr = 0;
+        return;
+    };
+    match scm::account(state.repo.provider, &token) {
+        Ok(account) => state.account = Some(account),
+        Err(err) => {
+            state.account = None;
+            state.error = Some(err);
+            return;
+        }
+    }
+    match scm::list_pull_requests(&state.repo, &token) {
+        Ok(prs) => {
+            state.prs = prs;
+            state.selected_pr = 0;
+        }
+        Err(err) => state.error = Some(err),
+    }
+}
+
 fn main() -> io::Result<()> {
     ratatui::run(|terminal| {
         let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
@@ -375,7 +615,9 @@ fn main() -> io::Result<()> {
                         break Ok(());
                     }
                 }
-                Event::Paste(text) if app.mode == Mode::Add => {
+                Event::Paste(text)
+                    if matches!(app.mode, Mode::Add | Mode::Login | Mode::PrTitle) =>
+                {
                     app.input.push_str(&text);
                 }
                 _ => {}
@@ -389,16 +631,21 @@ fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
 
-    if app.mode == Mode::Add {
+    if app.mode != Mode::Normal {
         match key.code {
             KeyCode::Esc => {
                 app.mode = Mode::Normal;
                 app.input.clear();
             }
-            KeyCode::Enter => {
-                let input = app.input.clone();
-                app.add_url(&input);
-            }
+            KeyCode::Enter => match app.mode {
+                Mode::Add => {
+                    let input = app.input.clone();
+                    app.add_url(&input);
+                }
+                Mode::Login => app.submit_scm_login(),
+                Mode::PrTitle => app.submit_pull_request(),
+                Mode::Normal => {}
+            },
             KeyCode::Backspace => {
                 app.input.pop();
             }
@@ -431,6 +678,7 @@ fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         },
         Screen::Repo => match key.code {
             KeyCode::Esc => app.close_repo(),
+            KeyCode::Char('s') => app.open_scm(),
             KeyCode::Tab => {
                 app.focus = match app.focus {
                     Focus::Tree => Focus::Preview,
@@ -454,6 +702,19 @@ fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
                 Focus::Tree => app.tree_bottom(),
                 Focus::Preview => app.preview_bottom(),
             },
+            _ => {}
+        },
+        Screen::Scm => match key.code {
+            KeyCode::Esc => app.close_scm(),
+            KeyCode::Char('l') => app.start_scm_login(),
+            KeyCode::Char('u') => app.push_scm(),
+            KeyCode::Char('n') => app.start_pull_request(),
+            KeyCode::Char('o') => app.open_selected_pull_request(),
+            KeyCode::Char('r') => app.refresh_scm(),
+            KeyCode::Down | KeyCode::Char('j') => app.next_pr(),
+            KeyCode::Up | KeyCode::Char('k') => app.prev_pr(),
+            KeyCode::Home | KeyCode::Char('g') => app.pr_top(),
+            KeyCode::End | KeyCode::Char('G') => app.pr_bottom(),
             _ => {}
         },
     }
@@ -521,25 +782,69 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 Span::styled(path, Style::default().fg(theme.muted)),
             ])
         }
+        Screen::Scm => {
+            let provider = app
+                .scm
+                .as_ref()
+                .map(|state| state.repo.provider.label())
+                .unwrap_or("SCM");
+            let project = app
+                .scm
+                .as_ref()
+                .map(|state| state.repo.project.as_str())
+                .unwrap_or("");
+            let account = app
+                .scm
+                .as_ref()
+                .and_then(|state| state.account.as_deref())
+                .unwrap_or("not logged in");
+            Line::from(vec![
+                Span::styled(
+                    " gitview ",
+                    Style::default()
+                        .bg(theme.accent)
+                        .fg(theme.on_accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    provider,
+                    Style::default()
+                        .fg(theme.text_bright)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(project, Style::default().fg(theme.muted)),
+                Span::raw("  "),
+                Span::styled(account, Style::default().fg(theme.accent)),
+            ])
+        }
     };
     frame.render_widget(Paragraph::new(header), chunks[0]);
 
     match app.screen {
         Screen::Repos => draw_repos(frame, app, chunks[1]),
         Screen::Repo => draw_repo(frame, app, chunks[1]),
+        Screen::Scm => draw_scm(frame, app, chunks[1]),
     }
 
-    let footer = if app.mode == Mode::Add {
+    let footer = if app.mode != Mode::Normal {
+        let (label, shown) = match app.mode {
+            Mode::Add => ("URL", app.input.clone()),
+            Mode::Login => ("Token", "•".repeat(app.input.chars().count())),
+            Mode::PrTitle => ("PR title", app.input.clone()),
+            Mode::Normal => ("", String::new()),
+        };
         Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                "URL",
+                label,
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(app.input.clone(), Style::default().fg(theme.text_bright)),
+            Span::styled(shown, Style::default().fg(theme.text_bright)),
             Span::styled("_", Style::default().fg(theme.accent)),
         ])
     } else if let Some(message) = &app.message {
@@ -566,6 +871,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         ("j/k", "tree"),
                         ("enter", "read"),
                         ("tab", "content"),
+                        ("s", "scm"),
                         ("esc", "repos"),
                     ],
                 ),
@@ -576,10 +882,23 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         ("j/k", "scroll"),
                         ("g/G", "top/bottom"),
                         ("tab", "tree"),
+                        ("s", "scm"),
                         ("esc", "repos"),
                     ],
                 ),
             },
+            Screen::Scm => footer_hints(
+                theme,
+                &[
+                    ("q", "quit"),
+                    ("l", "login"),
+                    ("u", "push"),
+                    ("n", "new PR"),
+                    ("o", "open"),
+                    ("r", "refresh"),
+                    ("esc", "repo"),
+                ],
+            ),
         }
     };
     frame.render_widget(Paragraph::new(footer), chunks[2]);
@@ -613,6 +932,126 @@ fn panel(theme: Theme, title: Line<'static>, focused: bool) -> Block<'static> {
         }))
         .title(title)
         .padding(Padding::horizontal(1))
+}
+
+fn draw_scm(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(state) = &app.scm else {
+        return;
+    };
+    let theme = app.theme;
+    let chunks = Layout::vertical([Constraint::Length(8), Constraint::Min(0)]).split(area);
+
+    let account = state.account.as_deref().unwrap_or("not logged in");
+    let auth = if state.token.is_some() {
+        "token ready"
+    } else {
+        "login required"
+    };
+    let mut info = vec![
+        Line::from(vec![
+            Span::styled(" provider  ", Style::default().fg(theme.muted)),
+            Span::styled(
+                state.repo.provider.label(),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled("account  ", Style::default().fg(theme.muted)),
+            Span::styled(account, Style::default().fg(theme.text_bright)),
+        ]),
+        Line::from(vec![
+            Span::styled(" repo      ", Style::default().fg(theme.muted)),
+            Span::styled(state.repo.project.as_str(), Style::default().fg(theme.text)),
+        ]),
+        Line::from(vec![
+            Span::styled(" branch    ", Style::default().fg(theme.muted)),
+            Span::styled(app.branch.as_str(), Style::default().fg(theme.code)),
+            Span::styled("  ->  ", Style::default().fg(theme.accent_dim)),
+            Span::styled(state.base.as_str(), Style::default().fg(theme.text)),
+        ]),
+        Line::from(vec![
+            Span::styled(" auth      ", Style::default().fg(theme.muted)),
+            Span::styled(auth, Style::default().fg(theme.markdown)),
+        ]),
+        Line::from(vec![
+            Span::styled(" remote    ", Style::default().fg(theme.muted)),
+            Span::styled(state.remote.as_str(), Style::default().fg(theme.muted)),
+        ]),
+    ];
+    if let Some(error) = &state.error {
+        info.push(Line::from(vec![
+            Span::styled(" error     ", Style::default().fg(theme.warning)),
+            Span::styled(error.as_str(), Style::default().fg(theme.warning)),
+        ]));
+    }
+    let info_block = panel(
+        theme,
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("", Style::default().fg(theme.accent)),
+            Span::raw(" Source Control "),
+        ]),
+        true,
+    );
+    frame.render_widget(Paragraph::new(info).block(info_block), chunks[0]);
+
+    let title = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("", Style::default().fg(theme.accent)),
+        Span::raw(format!(" Pull Requests ({}) ", state.prs.len())),
+    ]);
+    let block = panel(theme, title, false);
+    let inner = block.inner(chunks[1]);
+    frame.render_widget(block, chunks[1]);
+
+    if state.prs.is_empty() {
+        let message = if state.token.is_none() {
+            "Log in with l to load pull requests."
+        } else {
+            "No open pull requests. Press n to create one."
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(Style::default().fg(theme.muted)),
+            inner,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = state
+        .prs
+        .iter()
+        .map(|pull| {
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("#{} ", pull.number),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(pull.title.as_str(), Style::default().fg(theme.text_bright)),
+                Span::raw("  "),
+                Span::styled(
+                    format!("@{}", pull.author),
+                    Style::default().fg(theme.muted),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} -> {}", pull.source, pull.target),
+                    Style::default().fg(theme.accent_dim),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let list = List::new(items).highlight_symbol("▌ ").highlight_style(
+        Style::default()
+            .bg(theme.selection_bg)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut list_state = ListState::default().with_selected(Some(state.selected_pr));
+    frame.render_stateful_widget(list, inner, &mut list_state);
 }
 
 fn draw_repos(frame: &mut Frame, app: &App, area: Rect) {
